@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Post the Instagram stories that are due, through Instagram's own publishing API.
 
-Run by .github/workflows/stories.yml every half hour. schedule.json lists every story: when it goes
+Run by .github/workflows/stories.yml every half hour (GitHub starts these hours late, so a run
+waits up to WAIT for the next story) and whenever an outside timer calls the workflow. schedule.json lists every story: when it goes
 out and the clips it is made of, in the order they play; posted.json is the ledger of what went
 out, so a run never posts anything twice and a run that failed half way picks up where it stopped.
 
@@ -21,6 +22,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 GRAPH = "https://graph.facebook.com/v23.0"
 HOST = "https://staging.iconoteka.com/"          # where the clips are served from
 LATE = timedelta(hours=6)                        # a story more than this late is skipped, not sent
+WAIT = timedelta(hours=5, minutes=15)            # a run stays up this long for the next story due
+CHAIN = timedelta(hours=20)                      # a story this close: the run hands over to a fresh one
 DRY = os.environ.get("DRY_RUN") == "1"
 
 def call(method, path, **params):
@@ -68,20 +71,11 @@ def reel(ig, url, caption):
         time.sleep(15)
     raise RuntimeError(f"{url}: still processing after ten minutes")
 
-def main():
-    sched = json.load(open(os.path.join(HERE, "schedule.json")))["stories"]
-    extra = os.path.join(HERE, "posts.json")
-    if os.path.exists(extra):
-        sched = sched + json.load(open(extra))["posts"]
-    ledger_file = os.path.join(HERE, "posted.json")
-    ledger = json.load(open(ledger_file)) if os.path.exists(ledger_file) else {}
-    now = datetime.now(timezone.utc)
-    due = [s for s in sched if datetime.fromisoformat(s["at"]) <= now
-           and len(ledger.get(s["id"], {}).get("media", [])) < len(s["shots"])]
-    if not due and not DRY:
-        print("nothing due"); return
-    ig = account()                               # a dry run still proves the token reaches the account
-    print(f"posting as Instagram account {ig}")
+def unposted(s, ledger):
+    done = ledger.get(s["id"], {})
+    return not done.get("skipped") and len(done.get("media", [])) < len(s["shots"])
+
+def post(due, ledger, ledger_file, now, ig):
     for s in due:
         at = datetime.fromisoformat(s["at"])
         done = ledger.setdefault(s["id"], {"media": []})
@@ -101,8 +95,53 @@ def main():
             print(f"{s['id']}: posted {shot} as {media}")
             if i < len(s["shots"]) - 1:
                 time.sleep(20)                   # the next clip of the same story after this one
+
+def main():
+    sched = json.load(open(os.path.join(HERE, "schedule.json")))["stories"]
+    extra = os.path.join(HERE, "posts.json")
+    if os.path.exists(extra):
+        sched = sched + json.load(open(extra))["posts"]
+    ledger_file = os.path.join(HERE, "posted.json")
+    ledger = json.load(open(ledger_file)) if os.path.exists(ledger_file) else {}
+    start = datetime.now(timezone.utc)
+    ig = None
+    while True:
+        now = datetime.now(timezone.utc)
+        due = [s for s in sched if datetime.fromisoformat(s["at"]) <= now and unposted(s, ledger)]
+        if due or DRY:
+            ig = ig or account()                 # a dry run still proves the token reaches the account
+            print(f"posting as Instagram account {ig}")
+            post(due, ledger, ledger_file, now, ig)
+        elif ig is None:
+            print("nothing due")
+        if DRY:
+            break
+        # GitHub starts the half-hour runs hours late, so a run that finds the next story close
+        # stays up and posts it on time instead of leaving it to a run that may never come.
+        later = sorted(datetime.fromisoformat(s["at"]) for s in sched
+                       if unposted(s, ledger) and datetime.fromisoformat(s["at"]) > now)
+        if not later:
+            break
+        if later[0] - start <= WAIT:
+            print(f"waiting {(later[0] - now).total_seconds() / 60:.0f} min for the story at {later[0]}")
+            time.sleep((later[0] - now).total_seconds() + 30)
+            continue
+        if later[0] - now <= CHAIN:
+            # too far for this run: wait out its time, then the workflow starts a fresh run
+            rest = (start + WAIT - now).total_seconds()
+            print(f"story at {later[0]}: waiting {max(rest, 0) / 60:.0f} min, then handing over")
+            time.sleep(max(rest, 0))
+            handover()
+        break
     if not DRY:
         json.dump(ledger, open(ledger_file, "w"), indent=1)
+
+def handover():
+    """Tell the workflow to start the next run (it reads this from GITHUB_OUTPUT)."""
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        open(out, "a").write("handover=1\n")
+    print("handover=1")
 
 if __name__ == "__main__":
     try:

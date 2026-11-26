@@ -20,6 +20,16 @@
    "shots": [
     "social/chat-reply/chat-reply-post-4x5.mp4"
    ]
+  },
+  {
+   "id": "quiz-2026-11-26-resend",
+   "series": "Thursday Quiz",
+   "title": "Titanic",
+   "at": "2026-11-26T22:45:00+01:00",
+   "shots": [
+    "social/thursday-quiz/2026-11-26-titanic-1-intro.mp4",
+    "social/thursday-quiz/2026-11-26-titanic-2-question.mp4"
+   ]
   }
  ]
 }
